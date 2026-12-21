@@ -27,7 +27,7 @@ import {
 	screenEditorSessionId,
 } from "./editor-screen-source.ts";
 import { sessionEditorAllowed } from "./entitlements-service.ts";
-import { objectExists, presignGet, putFileObject } from "./storage-service.ts";
+import { downloadObjectToFile, objectExists, putFileObject } from "./storage-service.ts";
 
 export const PEAKS_PER_SECOND = 25;
 const PEAK_SAMPLE_RATE = 8000;
@@ -150,32 +150,36 @@ export async function prepareEditorTrack(outputId: string): Promise<void> {
 
 	const dir = await mkdtemp(path.join(tmpdir(), "openside-editor-prep-"));
 	try {
-		const masterUrl = await presignGet(output.masterKey, {
-			expiresInSeconds: 6 * 60 * 60,
-		});
+		const needsProxy = output.hasVideo && !hasProxy;
+		const masterPath = path.join(dir, "master");
+		// Use the storage client for remote reads so FFmpeg only opens local files.
+		if (needsProxy || screenTrack) {
+			await downloadObjectToFile(output.masterKey, masterPath);
+		}
 		const probe = screenTrack
-			? await probeMedia(masterUrl).catch(() => null)
+			? await probeMedia(masterPath).catch(() => null)
 			: null;
 		const hasAudio = probe?.hasVideo ? probe.hasAudio : !!output.hasAudio;
-		let peaksSource = masterUrl;
+		let peaksSource = masterPath;
 
-		if (output.hasVideo && !hasProxy) {
+		if (needsProxy) {
 			const proxyPath = path.join(dir, "proxy.mp4");
-			await buildProxy(masterUrl, proxyPath, output.fps ?? 30, hasAudio);
+			await buildProxy(masterPath, proxyPath, output.fps ?? 30, hasAudio);
 			await putFileObject(keys.proxyKey, proxyPath, "video/mp4");
-			// The proxy's audio is the master's, on the same timeline - read the
-			// waveform from the local file instead of streaming the master again.
+			// The proxy's audio follows the master's timeline.
 			peaksSource = proxyPath;
-		} else if (output.variant === "RAW" && output.audioWavKey) {
-			// The lossless WAV starts at the RAW master's t=0 and is audio only.
-			// (An ALIGNED file has a black lead-in the WAV doesn't, so it reads
-			// its own audio.)
-			peaksSource = await presignGet(output.audioWavKey, {
-				expiresInSeconds: 6 * 60 * 60,
-			});
 		}
 
 		if (!hasPeaks) {
+			if (hasAudio && !needsProxy) {
+				if (output.variant === "RAW" && output.audioWavKey) {
+					// The lossless WAV starts at the RAW master's t=0.
+					peaksSource = path.join(dir, "peaks-source.wav");
+					await downloadObjectToFile(output.audioWavKey, peaksSource);
+				} else if (!screenTrack) {
+					await downloadObjectToFile(output.masterKey, masterPath);
+				}
+			}
 			const peaksPath = path.join(dir, "peaks.bin");
 			const bytes = hasAudio
 				? await computePeaks(peaksSource)
