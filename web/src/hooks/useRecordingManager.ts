@@ -170,6 +170,10 @@ interface UseRecordingManagerReturn {
   combinedChunkIndex: number;
   screenChunkIndex: number;
   pendingUploads: number;
+  heldUploads: number;
+  memoryOnlyUploads: number;
+  retryUploads: () => void;
+  uploadVerified: boolean;
   /** Byte progress (0-100) of the chunks uploading right now; 100 when idle. */
   chunkUploadProgress: number;
   /** This take's chunks so far (every track: camera, mic audio, screen). */
@@ -230,6 +234,9 @@ interface TrackRoute {
   ready: Promise<string | null>;
   abandoned: boolean;
   completed: boolean;
+  report?: Promise<void>;
+  verify?: () => Promise<boolean>;
+  verified?: boolean;
 }
 
 function generateRecordingSessionId(): string {
@@ -336,6 +343,7 @@ export default function useRecordingManager(
 
   const [recordingState, setRecordingState] = useState<RecordingState>("idle");
   const [error, setError] = useState<string | null>(null);
+  const [uploadVerified, setUploadVerified] = useState(false);
   const [stopRequestFailed, setStopRequestFailed] = useState(false);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [spaceRecordingSessionId, setSpaceRecordingSessionId] = useState<
@@ -724,20 +732,38 @@ export default function useRecordingManager(
       recordedCount: number,
       size?: { width: number; height: number },
     ) => {
-      if (route.completed) return;
+      if (route.completed) return route.report;
       route.completed = true;
       const recordingId = route.recordingId ?? (await route.ready);
       if (!recordingId) return;
       const expectedSegments =
         route.baseSequence + Math.max(recordedCount, route.localCount);
+      const payload = {
+        expectedSegments,
+        participantSessionId: participantSessionIdRef.current,
+        spaceId: spaceIdRef.current,
+        ...(size ? { width: size.width, height: size.height } : {}),
+      };
+      // The existing, idempotent completion endpoint returns the server's
+      // ordered segment list, including segments sent by a previous tab.
+      route.verify = async () => {
+        const response = await api.post<{
+          data: { expectedSegments: number; segments: { sequenceNumber: number }[] };
+        }>(`/recording/participant/${recordingId}/complete`, payload);
+        const track = response?.data?.data;
+        // A missing receipt cannot be verified by replaying the same
+        // unsupported response. Keep this take unconfirmed.
+        if (!Array.isArray(track?.segments)) {
+          route.verify = undefined;
+          return false;
+        }
+        return track.expectedSegments >= expectedSegments &&
+          track.segments.length === track.expectedSegments &&
+          track.segments.every((segment, i) => segment.sequenceNumber === i);
+      };
       for (let attempt = 0; attempt < 6; attempt++) {
         try {
-          await api.post(`/recording/participant/${recordingId}/complete`, {
-            expectedSegments,
-            participantSessionId: participantSessionIdRef.current,
-            spaceId: spaceIdRef.current,
-            ...(size ? { width: size.width, height: size.height } : {}),
-          });
+          route.verified = await route.verify();
           return;
         } catch (err) {
           const status = isAxiosError(err) ? err.response?.status : undefined;
@@ -750,7 +776,7 @@ export default function useRecordingManager(
           }
           // The server's recovery sweep completes it anyway if this never
           // lands - retrying just makes it immediate.
-          await delay(1000 * 2 ** attempt);
+          if (attempt < 5) await delay(1000 * 2 ** attempt);
         }
       }
     },
@@ -1172,6 +1198,7 @@ export default function useRecordingManager(
       const chimeAt = data.startedAt;
       const take = { ...data, startedAt: data.startedAt + START_CHIME_MS };
 
+      setUploadVerified(false);
       setSessionId(take.sessionId);
       setSpaceRecordingSessionId(take.spaceRecordingSessionId);
       setCombinedRecordingId(null);
@@ -1334,7 +1361,11 @@ export default function useRecordingManager(
         const pcmRoute = routes.get("pcm");
         if (pcmRoute) completions.push(completeRoute(pcmRoute, pcmChunks));
         for (const route of routes.values()) {
-          if (!route.key.startsWith("screen:") || route.completed) continue;
+          if (!route.key.startsWith("screen:")) continue;
+          if (route.report) {
+            completions.push(route.report);
+            continue;
+          }
           const count =
             screen && `screen:${screen.shareId}` === route.key
               ? screen.chunkCount
@@ -1355,20 +1386,31 @@ export default function useRecordingManager(
         }
         // Not awaited: a track whose registration is still retrying would hold
         // the stop up. They land on their own.
-        completionsRef.current = Promise.allSettled(completions);
-
-        // Uploads finish in the background; the UI shows progress meanwhile.
-        void uploaderRef.current
-          .waitUntilDrained(Number.POSITIVE_INFINITY)
-          .then(() => {
-            if (stoppingSessionRef.current === target) {
-              stoppingSessionRef.current = null;
-            }
-            // A newer take may already be running - don't clobber its state.
-            if (!activeSessionRef.current && !capturingSessionRef.current) {
-              setRecordingState("complete");
-            }
-          });
+        const reports = Promise.allSettled(completions);
+        completionsRef.current = reports;
+        const take = takeChunksRef.current;
+        // A late track registration can enqueue its first blobs AFTER stop.
+        // Wait for that before draining. Old takes never overwrite newer ones.
+        void reports.then(async () => {
+          const drained = await uploaderRef.current.waitUntilDrained(
+            Number.POSITIVE_INFINITY, target,
+          );
+          if (drained === false) return;
+          const verified = await Promise.all([...routes.values()].map(async (route) => {
+            if (route.abandoned || !route.recordingId) return false;
+            if (route.verified) return true;
+            // The first report normally races the last PUT. Recheck once.
+            return route.verify?.().catch(() => false) ?? false;
+          }));
+          if (stoppingSessionRef.current === target) stoppingSessionRef.current = null;
+          if (take !== takeChunksRef.current || activeSessionRef.current ||
+              capturingSessionRef.current) return;
+          // "complete" ends the local recorder lifecycle. Only verified
+          // receipts may produce an upload success message or socket event.
+          setUploadVerified(take.total > 0 && take.uploadedKeys.size === take.total &&
+            verified.length > 0 && verified.every(Boolean));
+          setRecordingState("complete");
+        });
       } catch (err) {
         const message =
           err instanceof Error ? err.message : "Failed to stop recording";
@@ -1604,7 +1646,7 @@ export default function useRecordingManager(
     if (screenKeyRef.current === key) screenKeyRef.current = null;
     const route = routesRef.current.get(key);
     if (route) {
-      void completeRoute(
+      route.report = completeRoute(
         route,
         result.chunkCount,
         screenMaxSizesRef.current.get(key),
@@ -1725,8 +1767,8 @@ export default function useRecordingManager(
   // uploading from IndexedDB in the background.
   const finishLocalRecording = useCallback(async () => {
     const current = capturingSessionRef.current ?? activeSessionRef.current;
-    if (!current) return;
-    await handleRecordingStopped(current);
+    if (current) await handleRecordingStopped(current);
+    else if (!stoppingSessionRef.current && !uploaderRef.current.pendingCount) return;
     // Give the completion reports a moment to land before the page goes.
     await Promise.race([completionsRef.current, delay(5000)]);
     await uploaderRef.current.waitUntilDrained(LEAVE_DRAIN_TIMEOUT_MS);
@@ -1898,6 +1940,10 @@ export default function useRecordingManager(
     combinedChunkIndex: localRecording.combinedChunkIndex,
     screenChunkIndex: localRecording.screenChunkIndex,
     pendingUploads: uploader.pendingCount,
+    heldUploads: uploader.heldCount,
+    memoryOnlyUploads: uploader.memoryOnlyCount,
+    retryUploads: uploader.retryHeld,
+    uploadVerified,
     chunkUploadProgress: uploader.chunkProgress,
     takeChunks,
     countdownValue,

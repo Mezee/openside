@@ -41,6 +41,8 @@ export interface BufferedChunk {
   /** Stable id: `${participantRecordingId}:${sequenceNumber}`. */
   id: string;
   uploadScope?: BufferedUploadScope;
+  /** Storage acknowledged the PUT. After a reload only registration remains. */
+  uploadedKey?: string;
   spaceId: string;
   spaceRecordingSessionId: string;
   recordingSessionId: string;
@@ -167,6 +169,16 @@ export async function deleteChunk(id: string): Promise<void> {
   const db = await openDb();
   const store = tx(db, "readwrite");
   store.delete(id);
+  await waitForCommit(store.transaction);
+}
+
+/** Update the existing row only. Never recreate a discarded chunk. */
+export async function checkpointUpload(id: string, assetKey: string): Promise<void> {
+  const store = tx(await openDb(), "readwrite");
+  const request = store.get(id);
+  request.onsuccess = () => {
+    if (request.result) store.put({ ...request.result, uploadedKey: assetKey });
+  };
   await waitForCommit(store.transaction);
 }
 

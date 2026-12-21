@@ -60,6 +60,7 @@ interface RecordingContextValue {
   isPauseRequestPending: boolean;
   recordingDurationMs: number;
   pendingUploads: number;
+  uploadVerified: boolean;
   /** Chunk upload progress, 0–100. */
   uploadProgress: number;
   /** This participant's chunks in the current take: recorded vs uploaded. */
@@ -402,7 +403,7 @@ const RecordingProvider = ({
 
   // Closing/reloading this tab kills the capture (see useUnloadWarning), so
   // confirm first while anything is still recording or uploading.
-  useUnloadWarning(isActive);
+  useUnloadWarning(isActive || manager.pendingUploads > 0);
 
   const toggleRecording = useCallback(() => {
     if (!canControl) return;
@@ -450,10 +451,10 @@ const RecordingProvider = ({
   // show every participant's progress, not just their own.
   const recordingSessionId = manager.sessionId;
   const localIdentity = localParticipant.identity;
-  const uploadDone = manager.recordingState === "complete";
+  const uploadDone = manager.recordingState === "complete" && manager.uploadVerified;
   const { uploaded: chunksUploaded, total: chunksTotal } = manager.takeChunks;
   const isUploadPhase =
-    uploadDone ||
+    manager.recordingState === "complete" ||
     manager.recordingState === "stopping" ||
     manager.recordingState === "uploading";
   useEffect(() => {
@@ -461,7 +462,7 @@ const RecordingProvider = ({
     socket.emit("recording-upload-progress", roomCode, {
       identity: localIdentity,
       sessionId: recordingSessionId,
-      progress: uploadDone ? 100 : uploadProgress,
+      progress: uploadDone ? 100 : Math.min(99, uploadProgress),
       done: uploadDone,
       uploaded: chunksUploaded,
       total: chunksTotal,
@@ -535,6 +536,7 @@ const RecordingProvider = ({
       isPauseRequestPending: manager.isPauseRequestPending,
       recordingDurationMs: manager.recordingDurationMs,
       pendingUploads: manager.pendingUploads,
+      uploadVerified: manager.uploadVerified,
       uploadProgress,
       takeChunks: manager.takeChunks,
       participantUploads,
@@ -599,6 +601,24 @@ const RecordingProvider = ({
           sessionId={manager.sessionId}
           canVerifyUploads={!!me}
         />
+      )}
+      {(manager.heldUploads > 0 || manager.memoryOnlyUploads > 0 ||
+        (recordingState === "complete" && manager.takeChunks.total > 0 && !uploadDone)) && (
+        <div role="alert" className="fixed left-1/2 top-16 z-50 w-[min(26rem,94vw)] -translate-x-1/2 rounded-xl border border-amber-400/50 bg-call-background p-3 text-sm text-foreground shadow-lg">
+          {manager.memoryOnlyUploads > 0 && (
+            <p>Browser storage unavailable. Keep this tab open until uploads finish.</p>
+          )}
+          {manager.heldUploads > 0 ? (
+            <>
+              <p>{manager.heldUploads} recording chunks need attention. Keep this tab open.</p>
+              <button type="button" className="mt-2 underline" onClick={manager.retryUploads}>
+                Retry uploads
+              </button>
+            </>
+          ) : recordingState === "complete" && !uploadDone ? (
+            <p>OpenSide could not verify every recording chunk. Check the tracks before exporting.</p>
+          ) : null}
+        </div>
       )}
       {needsAudioTap && (
         <PcmRecoveryPrompt

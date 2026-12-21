@@ -29,6 +29,7 @@ import { isAxiosError } from "axios";
 import api from "@/lib/axiosInstance";
 import {
   buildChunkId,
+  checkpointUpload,
   deleteChunk,
   getAllChunks,
   hasChunk,
@@ -75,7 +76,10 @@ interface UseChunkUploaderReturn {
   /** Drain any chunks left in IndexedDB from a previous (crashed) session. */
   resumeOrphans: (options?: ResumeOrphansOptions) => Promise<void>;
   /** Resolves when the queue is fully drained (all chunks uploaded). */
-  waitUntilDrained: (timeoutMs?: number) => Promise<boolean>;
+  waitUntilDrained: (timeoutMs?: number, sessionId?: string) => Promise<boolean>;
+  retryHeld: () => void;
+  heldCount: number;
+  memoryOnlyCount: number;
   /** Drop every chunk of a session that's being deleted (see the queue). */
   discardSession: (recordingSessionId: string) => Promise<void>;
   /** Number of successfully uploaded segments for a given recording. */
@@ -93,6 +97,7 @@ interface UploaderOptions {
 }
 
 const DEFAULT_CONCURRENCY = 3;
+const MEETING_STALL_MS = 20_000;
 const BASE_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 30000;
 /** While the browser reports offline, probe this often (onLine can be wrong). */
@@ -119,8 +124,8 @@ interface QueueItem extends BufferedChunk {
   inFlight: boolean;
   /** In IndexedDB (so another uploader may have finished it). */
   persisted: boolean;
-  /** Set once the PUT succeeded - a retry then only registers. */
-  uploadedKey?: string;
+  /** Retain rejected meeting chunks until an explicit retry or a new page. */
+  held?: boolean;
   /** Bytes sent so far (progress). */
   loaded: number;
 }
@@ -148,6 +153,7 @@ export function putWithProgress(
   contentType: string,
   onProgress: (fraction: number) => void,
   headers: Record<string, string> = {},
+  stallMs = 0,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -156,7 +162,30 @@ export function putWithProgress(
     for (const [name, value] of Object.entries(headers)) {
       xhr.setRequestHeader(name, value);
     }
+    // Meeting chunks only. Renew on forward progress, including the wait
+    // for the final storage response. A slow upload can run indefinitely.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let lastBytes = 0;
+    const arm = () => {
+      if (!stallMs) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        // Status 0 uses the existing network retry path and a fresh presign.
+        console.warn("[ChunkUploader] stalled PUT", {
+          sizeBytes: blob.size,
+          sentBytes: lastBytes,
+          idleMs: stallMs,
+        });
+        xhr.abort();
+      }, stallMs);
+    };
+    xhr.onloadend = () => clearTimeout(timer);
+    xhr.ontimeout = () => reject(new PutError(0));
     xhr.upload.onprogress = (event) => {
+      if (event.loaded > lastBytes) {
+        lastBytes = event.loaded;
+        arm();
+      }
       if (event.lengthComputable && event.total > 0) {
         onProgress(event.loaded / event.total);
       }
@@ -168,6 +197,7 @@ export function putWithProgress(
     xhr.onerror = () => reject(new PutError(0));
     xhr.onabort = () => reject(new PutError(0));
     xhr.send(blob);
+    arm();
   });
 }
 
@@ -209,6 +239,9 @@ function classify(error: unknown, item: QueueItem): Outcome {
   if (isAxiosError(error)) {
     const status = error.response?.status;
     if (status === undefined) return "retry";
+    if (item.uploadScope === "space" && [400, 401, 403, 404, 413, 422].includes(status)) {
+      return "giveup";
+    }
     if ([400, 403, 404, 410, 413, 422].includes(status)) return "drop";
     if (status === 429 || status >= 500) return "retry";
   } else if (error instanceof PutError) {
@@ -244,6 +277,7 @@ function requestPersistentStorage(): void {
 
 interface QueueListener {
   onPending: (count: number) => void;
+  onHealth: (held: number, memoryOnly: number) => void;
   onProgress: (percent: number) => void;
   onFailedPermanently: () => void;
   onUploaded?: (info: {
@@ -278,6 +312,26 @@ class ChunkUploadQueue {
     private listener: QueueListener,
     private concurrency: number,
   ) {}
+
+  private publishHealth() {
+    let held = 0;
+    let memoryOnly = 0;
+    for (const item of this.items) {
+      if (item.held) held++;
+      if (!item.persisted) memoryOnly++;
+    }
+    this.listener.onHealth(held, memoryOnly);
+  }
+
+  retryHeld() {
+    for (const item of this.items) {
+      if (!item.held) continue;
+      item.held = false;
+      item.hardFailures = 0;
+      item.nextAttemptAt = 0;
+    }
+    this.pump();
+  }
 
   setEndpoints(endpoints: ChunkUploaderEndpoints) {
     this.endpoints = endpoints;
@@ -417,11 +471,14 @@ class ChunkUploadQueue {
     this.pump();
   }
 
-  waitUntilDrained(timeoutMs = 120000): Promise<boolean> {
+  waitUntilDrained(timeoutMs = 120000, sessionId?: string): Promise<boolean> {
     const start = Date.now();
     return new Promise((resolve) => {
       const check = () => {
-        if (this.pendingEnqueues === 0 && this.items.length === 0) {
+        if (this.disposed) return resolve(false);
+        if (this.pendingEnqueues === 0 && !this.items.some(
+          (item) => !sessionId || item.recordingSessionId === sessionId,
+        )) {
           resolve(true);
           return;
         }
@@ -468,6 +525,7 @@ class ChunkUploadQueue {
   private toItem(chunk: BufferedChunk, persisted: boolean): QueueItem {
     return {
       ...chunk,
+      uploadScope: chunk.uploadScope ?? "space",
       attempts: 0,
       hardFailures: 0,
       nextAttemptAt: 0,
@@ -487,10 +545,32 @@ class ChunkUploadQueue {
     const offline = isOffline();
     let nextWake = Number.POSITIVE_INFINITY;
 
-    // Oldest first, so a recording's chunks land roughly in order.
-    for (const item of this.items) {
+    // Reserve one of the two live slots for microphone data, even if the
+    // next audio blob has not arrived yet. Keep FIFO within each class.
+    // During drain, allow multiple video uploads and at least one of each
+    // when both are waiting. Screen-only recordings retain their original FIFO.
+    this.publishHealth();
+    const meeting = this.endpoints.scope === "space";
+    const audio = (item: QueueItem) =>
+      item.trackType === "pcm" || item.trackType === "audio";
+    const limit = Math.max(1, this.concurrency - 1);
+    let activeAudio = 0;
+    let activeVideo = 0;
+    if (meeting) {
+      for (const item of this.items) {
+        if (!item.inFlight) continue;
+        if (audio(item)) activeAudio++;
+        else activeVideo++;
+      }
+    }
+    const ordered = meeting
+      ? [...this.items.filter(audio), ...this.items.filter((item) => !audio(item))]
+      : this.items;
+    for (const item of ordered) {
       if (this.active >= this.concurrency) break;
-      if (item.inFlight) continue;
+      if (item.inFlight || item.held) continue;
+      const mic = audio(item);
+      if (meeting && (mic ? activeAudio : activeVideo) >= limit) continue;
       if (item.nextAttemptAt > now) {
         nextWake = Math.min(nextWake, item.nextAttemptAt);
         continue;
@@ -500,6 +580,8 @@ class ChunkUploadQueue {
         nextWake = Math.min(nextWake, now + OFFLINE_PROBE_MS);
         continue;
       }
+      if (mic) activeAudio++;
+      else activeVideo++;
       item.inFlight = true;
       this.active += 1;
       void this.runItem(item)
@@ -530,10 +612,10 @@ class ChunkUploadQueue {
         if (error instanceof PutError) item.uploadedKey = undefined;
         const outcome = classify(error, item);
         if (outcome !== "retry") {
-          console.warn(
-            `[ChunkUploader] ${outcome === "drop" ? "dropping" : "setting aside"} chunk ${item.id}:`,
-            error,
-          );
+          console.warn("[ChunkUploader] transfer needs attention", {
+            outcome, track: item.trackType, sequence: item.sequenceNumber,
+            status: isAxiosError(error) ? error.response?.status : undefined,
+          });
         }
         return outcome;
       }
@@ -553,6 +635,14 @@ class ChunkUploadQueue {
     const contentType = item.mimeType || "application/octet-stream";
 
     if (!item.uploadedKey) {
+      if (this.endpoints.scope === "space" && item.attempts > 0) {
+        console.info("[ChunkUploader] retry", {
+          track: item.trackType,
+          sequence: item.sequenceNumber,
+          retry: item.attempts,
+          ageMs: Date.now() - item.createdAt,
+        });
+      }
       // 1. Presign (fresh each attempt - an expired URL is just a retry).
       const presign = await api.post<PresignSegmentResponse>(presignPath, {
         participantRecordingId: item.participantRecordingId,
@@ -569,11 +659,23 @@ class ChunkUploadQueue {
 
       // 2. PUT blob straight to R2 (no auth header - the URL is the auth).
       item.loaded = 0;
-      await putWithProgress(uploadUrl, item.blob, contentType, (fraction) => {
-        item.loaded = fraction * item.blob.size;
-        this.syncProgress(false);
-      });
+      const meeting = this.endpoints.scope === "space";
+      await putWithProgress(
+        uploadUrl,
+        item.blob,
+        contentType,
+        (fraction) => {
+          item.loaded = fraction * item.blob.size;
+          this.syncProgress(false);
+        },
+        {},
+        meeting ? MEETING_STALL_MS : 0,
+      );
       item.uploadedKey = assetKey;
+      if (meeting && item.persisted) {
+        // A failed checkpoint only costs a repeat PUT after a reload.
+        await checkpointUpload(item.id, assetKey).catch(() => undefined);
+      }
     }
     item.loaded = item.blob.size;
 
@@ -628,9 +730,14 @@ class ChunkUploadQueue {
       void deleteChunk(item.id).catch(() => undefined);
       this.listener.onFailedPermanently();
     } else if (outcome === "giveup") {
-      remove();
-      this.setAside.add(item.id);
-      this.listener.onFailedPermanently();
+      if (item.uploadScope === "space") {
+        // Keep memory-only chunks alive too. Held entries never occupy a slot.
+        item.held = true;
+      } else {
+        remove();
+        this.setAside.add(item.id);
+        this.listener.onFailedPermanently();
+      }
     } else if (outcome === "busy") {
       item.nextAttemptAt = Date.now() + LOCK_BUSY_RETRY_MS;
     } else {
@@ -652,7 +759,8 @@ class ChunkUploadQueue {
       total += item.blob.size;
     }
     // The PUT tops out at 99 - only a registered chunk counts as done.
-    const percent = total > 0 ? Math.min(99, (loaded / total) * 99) : 100;
+    const percent = total > 0 ? Math.min(99, (loaded / total) * 99)
+      : this.items.length ? 0 : 100;
     const value = Math.max(0, Math.min(100, Math.round(percent)));
     const now = Date.now();
     if (value === this.lastProgress.value) return;
@@ -668,6 +776,8 @@ export default function useChunkUploader(
   options: UploaderOptions = {},
 ): UseChunkUploaderReturn {
   const [pendingCount, setPendingCount] = useState(0);
+  const [heldCount, setHeldCount] = useState(0);
+  const [memoryOnlyCount, setMemoryOnlyCount] = useState(0);
   const [failedPermanently, setFailedPermanently] = useState(false);
   const [chunkProgress, setChunkProgress] = useState(100);
   const [queue] = useState(
@@ -676,6 +786,10 @@ export default function useChunkUploader(
         endpoints,
         {
           onPending: setPendingCount,
+          onHealth: (held, memoryOnly) => {
+            setHeldCount(held);
+            setMemoryOnlyCount(memoryOnly);
+          },
           onProgress: setChunkProgress,
           onFailedPermanently: () => setFailedPermanently(true),
         },
@@ -718,8 +832,9 @@ export default function useChunkUploader(
       enqueue: (input: EnqueueChunkInput) => queue.enqueue(input),
       resumeOrphans: (resumeOptions?: ResumeOrphansOptions) =>
         queue.resumeOrphans(resumeOptions),
-      waitUntilDrained: (timeoutMs?: number) =>
-        queue.waitUntilDrained(timeoutMs),
+      waitUntilDrained: (timeoutMs?: number, sessionId?: string) =>
+        queue.waitUntilDrained(timeoutMs, sessionId),
+      retryHeld: () => queue.retryHeld(),
       discardSession: (recordingSessionId: string) =>
         queue.discardSession(recordingSessionId),
       getUploadedCount: (participantRecordingId: string) =>
@@ -731,7 +846,10 @@ export default function useChunkUploader(
   );
 
   return useMemo(
-    () => ({ ...methods, pendingCount, chunkProgress, failedPermanently }),
-    [methods, pendingCount, chunkProgress, failedPermanently],
+    () => ({
+      ...methods, pendingCount, chunkProgress, heldCount, memoryOnlyCount,
+      failedPermanently: failedPermanently || heldCount > 0,
+    }),
+    [methods, pendingCount, chunkProgress, failedPermanently, heldCount, memoryOnlyCount],
   );
 }

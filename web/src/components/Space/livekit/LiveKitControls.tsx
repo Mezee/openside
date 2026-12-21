@@ -67,7 +67,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/shared/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
-import { useGetRecordingSessionsBySpace } from "@/hooks/useRecording";
+import { useGetRecordingSession, useGetRecordingSessionsBySpace } from "@/hooks/useRecording";
 import { canSelectAudioOutput, sortMediaDevices } from "@/lib/mediaDevices";
 import { playCallSound, prepareCallSounds } from "@/lib/callSounds";
 import { toast } from "@/lib/toast";
@@ -408,6 +408,7 @@ const SavedSessionCard = ({
   spaceId,
   sessionId,
   onVisit,
+  verified,
   uploadProgress = null,
   chunks = null,
   participantUploads = null,
@@ -416,6 +417,7 @@ const SavedSessionCard = ({
   sessionId: string | null;
   onVisit: () => void;
   /** Set while this participant's chunks are still uploading (0-100). */
+  verified: boolean;
   uploadProgress?: number | null;
   /** This participant's chunks in the take: uploaded vs recorded. */
   chunks?: ChunkCounts | null;
@@ -446,11 +448,13 @@ const SavedSessionCard = ({
     !!spaceId,
     3000,
   );
-  const session =
-    sessionsData?.sessions?.find((s) => s.id === sessionId) ??
-    sessionsData?.sessions?.[0];
+  const session = sessionsData?.sessions?.find((s) => s.id === sessionId);
+  // The space list has identity but omits segment counts. Share the
+  // provider's cached detail request to detect salvaged partial tracks.
+  const { data: detail } = useGetRecordingSession(sessionId ?? "", false);
   const { thumbnailByIdentity, uploadedByIdentity, recordedPeople } =
     useMemo(() => {
+      const counts = new Map(detail?.participantRecordings?.map((r) => [r.id, r]));
       const thumbnails = new Map<string, string>();
       // Fallback for a missed socket update: true once every track is complete.
       const uploaded = new Map<string, boolean>();
@@ -460,9 +464,13 @@ const SavedSessionCard = ({
         const identity = rec.participant?.livekitIdentity;
         if (!identity) continue;
         if (rec.thumbnailUrl) thumbnails.set(identity, rec.thumbnailUrl);
+        const track = counts.get(rec.id);
         uploaded.set(
           identity,
-          (uploaded.get(identity) ?? true) && rec.isComplete,
+          (uploaded.get(identity) ?? true) && rec.isComplete &&
+            track?.expectedSegments != null &&
+            track.uploadedSegments === track.expectedSegments &&
+            !track.processingError && track.status !== "FAILED",
         );
         if (!people.has(identity)) {
           people.set(identity, {
@@ -479,7 +487,7 @@ const SavedSessionCard = ({
         uploadedByIdentity: uploaded,
         recordedPeople: people,
       };
-    }, [session]);
+    }, [session, detail]);
 
   // Everyone seen in the call while this card is up, so someone who leaves
   // keeps their name and picture even if the session data lacks them.
@@ -523,7 +531,7 @@ const SavedSessionCard = ({
     rows.push({
       identity: local.identity,
       person: personFor(local.identity),
-      done: !isUploading,
+      done: !isUploading && verified,
       progress: percent,
       chunks: hasChunks ? chunks : null,
       left: false,
@@ -549,7 +557,9 @@ const SavedSessionCard = ({
       rows.push({
         identity,
         person: personFor(identity),
-        done: reported?.done === true || uploaded === true,
+        done: reported ? reported.done &&
+          (reported.total === undefined || reported.uploaded === reported.total)
+          : uploaded === true,
         progress: reported ? clampPercent(reported.progress) : null,
         chunks:
           reported?.uploaded !== undefined &&
@@ -561,7 +571,7 @@ const SavedSessionCard = ({
       });
     }
   }
-  const allUploaded = rows.every((row) => row.done);
+  const allUploaded = rows.length > 0 && rows.every((row) => row.done);
 
   // Dismissal is remembered per session, so once the host closes it with the
   // cross it never comes back - including after a refresh or rejoin.
@@ -615,7 +625,9 @@ const SavedSessionCard = ({
       <p className="pr-6 text-lg font-semibold text-foreground">
         {allUploaded
           ? "Your recording is uploaded"
-          : rows.length > 1
+          : !isUploading
+            ? "Some tracks are unconfirmed"
+            : rows.length > 1
             ? "Uploading recordings"
             : "Uploading your recording"}
       </p>
@@ -643,10 +655,12 @@ const SavedSessionCard = ({
                       ? chunks
                         ? `Uploaded · ${formatChunkCount(chunks.total)}`
                         : "Uploaded"
+                      : !isUploading && identity === local?.identity
+                        ? "Upload unconfirmed"
                       : left
                         ? chunks
                           ? `Left the call · ${chunks.uploaded} of ${formatChunkCount(chunks.total)}`
-                          : "Left the call · uploading from their browser"
+                          : "Left the call · upload unconfirmed"
                         : chunks
                           ? `Uploading ${chunks.uploaded} of ${formatChunkCount(chunks.total)}`
                           : progress === null
@@ -1683,6 +1697,7 @@ const LiveKitControls = ({
             spaceId={recording.spaceId}
             sessionId={recording.sessionId}
             onVisit={recording.openRecording}
+            verified={recording.uploadVerified}
             uploadProgress={recording.uploadProgress}
             chunks={recording.takeChunks}
             participantUploads={participantUploads}
@@ -1699,6 +1714,7 @@ const LiveKitControls = ({
           spaceId={recording.spaceId}
           sessionId={recording.sessionId}
           onVisit={recording.openRecording}
+          verified={recording.uploadVerified}
           chunks={recording.takeChunks}
           participantUploads={participantUploads}
         />
